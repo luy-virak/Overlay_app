@@ -8,7 +8,7 @@ from PySide6.QtGui import QAction
 from PySide6.QtWidgets import QApplication, QInputDialog, QLineEdit, QMenu, QSystemTrayIcon
 
 from glass_gemini.config import ENV_PATH, IS_MAC
-from glass_gemini.native import HotkeyListener, disable_power_throttling
+from glass_gemini.native import HotkeyListener, configure_app, disable_power_throttling
 from glass_gemini.widgets import make_icon
 from glass_gemini.window import GlassChat
 
@@ -41,6 +41,7 @@ def main() -> int:
     if not api_key:
         return 1
 
+    configure_app()
     win = GlassChat(api_key)
 
     hotkey = HotkeyListener()
@@ -49,8 +50,12 @@ def main() -> int:
     hotkey.start()
 
     tray = QSystemTrayIcon(icon)
-    hotkey_mod = "Ctrl+Option" if IS_MAC else "Ctrl+Alt"
-    tray.setToolTip(f"Glass Gemini ({hotkey_mod}+G show/hide, {hotkey_mod}+A auto)")
+    tooltip = (
+        "Glass Gemini (Cmd+Option+G show/hide, Ctrl+Option+A auto)"
+        if IS_MAC
+        else "Glass Gemini (Ctrl+Alt+G show/hide, Ctrl+Alt+A auto)"
+    )
+    tray.setToolTip(tooltip)
     menu = QMenu()
     show_act = QAction("Show / Hide", menu, triggered=win.toggle)
     auto_act = QAction("Toggle Auto Screenshot", menu, triggered=win.toggle_auto)

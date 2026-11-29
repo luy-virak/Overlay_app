@@ -21,7 +21,12 @@ from PySide6.QtWidgets import (
 
 from glass_gemini.config import AUTO_PROMPT, AUTO_SECONDS, GLASS_MODE, IS_MAC, IS_WIN, OUTLINE
 from glass_gemini.gemini import GeminiSession
-from glass_gemini.native import enable_glass, exclude_from_capture, set_topmost
+from glass_gemini.native import (
+    enable_glass,
+    ensure_screen_recording_permission,
+    exclude_from_capture,
+    set_topmost,
+)
 from glass_gemini.styles import CHAT_CSS, STYLE
 from glass_gemini.widgets import InputBox, Outline, TitleBar
 
@@ -43,6 +48,12 @@ def grab_screen() -> bytes:
     """JPEG of the monitor under the mouse cursor."""
     screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
     if IS_MAC:
+        if not ensure_screen_recording_permission():
+            raise RuntimeError(
+                "macOS Screen Recording permission is required. "
+                "Enable your terminal/IDE in System Settings → Privacy & Security → "
+                "Screen & System Audio Recording, then quit and relaunch it."
+            )
         # Qt's grabWindow(0) relies on deprecated CGWindowListCreateImage on macOS 15+;
         # /usr/sbin/screencapture uses ScreenCaptureKit and respects NSWindowSharingNone.
         geo = screen.geometry()
@@ -60,14 +71,19 @@ def grab_screen() -> bytes:
                     tmp_path,
                 ],
                 capture_output=True,
+                text=True,
                 timeout=10,
             )
             if res.returncode == 0 and os.path.getsize(tmp_path) > 0:
                 img = QImage(tmp_path)
                 if not img.isNull():
                     return _encode_jpeg(img)
-        except Exception:
-            pass
+            detail = res.stderr.strip() or f"exit code {res.returncode}"
+            raise RuntimeError(
+                f"Screenshot failed ({detail}). Grant Screen Recording permission in "
+                "System Settings → Privacy & Security → Screen & System Audio Recording "
+                "and restart your terminal."
+            )
         finally:
             try:
                 os.unlink(tmp_path)
@@ -222,7 +238,7 @@ class GlassChat(QWidget):
         if not self.messages:
             if IS_MAC:
                 hint = (
-                    "Ctrl+Opt+G show/hide · Esc hide · ⌘L new chat · "
+                    "⌘⌥G show/hide · Esc hide · ⌘L new chat · "
                     "Ctrl+Opt+A auto · ⌘⇧S screenshot · ⌘Q quit"
                 )
             else:
@@ -256,7 +272,12 @@ class GlassChat(QWidget):
         if self.shot_on:
             self.shot_on = False
             self.update_title()
-            image = self.capture()
+            try:
+                image = self.capture()
+            except Exception as e:
+                self.messages.append(["err", str(e)])
+                self.render()
+                return
         self.input.clear()
         self._send(text, image)
 
@@ -295,7 +316,14 @@ class GlassChat(QWidget):
             if time.monotonic() - self.busy_since < BUSY_TIMEOUT:
                 return  # previous reply still streaming; try again next tick
             self.busy = False  # request hung past the HTTP timeout: don't block auto forever
-        self._send(AUTO_PROMPT, self.capture(), auto=True)  # every tick, changed or not
+        try:
+            shot = self.capture()
+        except Exception as e:
+            self.set_auto(False)
+            self.messages.append(["err", str(e)])
+            self.render()
+            return
+        self._send(AUTO_PROMPT, shot, auto=True)  # every tick, changed or not
 
     def on_chunk(self, s: str) -> None:
         self.messages[-1][1] += s

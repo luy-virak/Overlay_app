@@ -12,15 +12,28 @@ if IS_WIN:
         exclude_from_capture,
         set_topmost,
     )
+
+    def configure_app() -> None:
+        pass
+
+    def ensure_screen_recording_permission() -> bool:
+        return True
 elif IS_MAC:
     from glass_gemini.macos import (
         MacHotkeyListener as HotkeyListener,
+        configure_app,
         disable_app_nap as disable_power_throttling,
         enable_blur as enable_glass,
+        ensure_screen_recording_permission,
         exclude_from_capture,
         set_topmost,
     )
 else:
+    def configure_app() -> None:
+        pass
+
+    def ensure_screen_recording_permission() -> bool:
+        return True
     def enable_glass(_win_id: int) -> bool:
         return False
 

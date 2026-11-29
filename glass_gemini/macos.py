@@ -12,7 +12,13 @@ if IS_MAC:
     # Ensure AppKit and Foundation classes are registered with the ObjC runtime.
     ctypes.cdll.LoadLibrary("/System/Library/Frameworks/Foundation.framework/Foundation")
     ctypes.cdll.LoadLibrary("/System/Library/Frameworks/AppKit.framework/AppKit")
+    _cg = ctypes.cdll.LoadLibrary("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
     _carbon = ctypes.cdll.LoadLibrary("/System/Library/Frameworks/Carbon.framework/Carbon")
+
+    _cg.CGPreflightScreenCaptureAccess.argtypes = []
+    _cg.CGPreflightScreenCaptureAccess.restype = ctypes.c_bool
+    _cg.CGRequestScreenCaptureAccess.argtypes = []
+    _cg.CGRequestScreenCaptureAccess.restype = ctypes.c_bool
 
     _objc.objc_getClass.argtypes = [ctypes.c_char_p]
     _objc.objc_getClass.restype = ctypes.c_void_p
@@ -148,6 +154,19 @@ def enable_blur(win_id: int) -> bool:
         return False
 
 
+def configure_app() -> None:
+    """Switch to Accessory activation policy (LSUIElement) so macOS allows floating over full-screen Spaces."""
+    if not IS_MAC:
+        return
+    try:
+        nsapp = _msg(_cls("NSApplication"), "sharedApplication", ctypes.c_void_p)
+        if nsapp:
+            # NSApplicationActivationPolicyAccessory = 1
+            _msg(nsapp, "setActivationPolicy:", ctypes.c_bool, (ctypes.c_int64,), 1)
+    except Exception:
+        pass
+
+
 def set_topmost(win_id: int, on: bool) -> None:
     """Keep the overlay floating above all apps, across Spaces and full-screen windows."""
     if not IS_MAC:
@@ -159,13 +178,20 @@ def set_topmost(win_id: int, on: bool) -> None:
         # Qt.Tool creates an NSPanel which hides on app deactivation by default; prevent that.
         if _msg(nswin, "respondsToSelector:", ctypes.c_bool, (ctypes.c_void_p,), _sel("setHidesOnDeactivate:")):
             _msg(nswin, "setHidesOnDeactivate:", None, (ctypes.c_bool,), False)
-        # NSFloatingWindowLevel = 3 (or NSNormalWindowLevel = 0)
-        _msg(nswin, "setLevel:", None, (ctypes.c_int64,), 3 if on else 0)
-        # CanJoinAllSpaces (1 << 0) | Stationary (1 << 4) | FullScreenAuxiliary (1 << 8)
-        behavior = (1 << 0) | (1 << 8) if on else 0
+        # Add NSWindowStyleMaskNonactivatingPanel (1 << 7) so interacting with the overlay
+        # does not switch Spaces away from a full-screen app.
+        if on:
+            mask = _msg(nswin, "styleMask", ctypes.c_uint64)
+            _msg(nswin, "setStyleMask:", None, (ctypes.c_uint64,), mask | (1 << 7))
+        # NSStatusWindowLevel = 25 floats above full-screen apps; NSNormalWindowLevel = 0.
+        _msg(nswin, "setLevel:", None, (ctypes.c_int64,), 25 if on else 0)
+        # CanJoinAllSpaces (1 << 0) | Stationary (1 << 4) | IgnoresCycle (1 << 6) | FullScreenAuxiliary (1 << 8)
+        behavior = (1 << 0) | (1 << 4) | (1 << 6) | (1 << 8) if on else 0
         _msg(nswin, "setCollectionBehavior:", None, (ctypes.c_uint64,), behavior)
         # Avoid rectangular macOS shadow around the transparent frameless overlay.
         _msg(nswin, "setHasShadow:", None, (ctypes.c_bool,), False)
+        if on:
+            _msg(nswin, "orderFrontRegardless", None)
     except Exception:
         pass
 
@@ -193,6 +219,19 @@ def disable_app_nap() -> None:
         pass
 
 
+def ensure_screen_recording_permission() -> bool:
+    """Check macOS Screen Recording permission; trigger the system prompt if not granted."""
+    if not IS_MAC:
+        return True
+    try:
+        if _cg.CGPreflightScreenCaptureAccess():
+            return True
+        _cg.CGRequestScreenCaptureAccess()
+        return False
+    except Exception:
+        return True
+
+
 def exclude_from_capture(win_id: int) -> bool:
     """Hide this window from screenshots / screen share via NSWindowSharingNone."""
     if not IS_MAC:
@@ -209,9 +248,9 @@ def exclude_from_capture(win_id: int) -> bool:
 
 
 class MacHotkeyListener(QObject):
-    """Global Ctrl+Option+<key> hotkeys via Carbon RegisterEventHotKey (no Accessibility needed)."""
+    """Global macOS hotkeys via Carbon RegisterEventHotKey (no Accessibility needed)."""
 
-    pressed = Signal()  # Ctrl+Option+G: show / hide
+    pressed = Signal()  # Cmd+Option+G: show / hide
     auto_pressed = Signal()  # Ctrl+Option+A: toggle auto screenshots
 
     def __init__(self, parent=None):
@@ -228,13 +267,14 @@ class MacHotkeyListener(QObject):
             kEventHotKeyPressed = 5
             kEventParamDirectObject = 0x2D2D2D2D  # '----'
             typeEventHotKeyID = 0x686B6964  # 'hkid'
+            cmdKey = 1 << 8
             optionKey = 1 << 11
             controlKey = 1 << 12
             sig = 0x474C5353  # 'GLSS'
 
             signals = {
-                1: ("G", 0x05, self.pressed),  # kVK_ANSI_G
-                2: ("A", 0x00, self.auto_pressed),  # kVK_ANSI_A
+                1: ("Cmd+Option+G", 0x05, cmdKey | optionKey, self.pressed),  # kVK_ANSI_G
+                2: ("Ctrl+Option+A", 0x00, controlKey | optionKey, self.auto_pressed),  # kVK_ANSI_A
             }
 
             def _on_hotkey(_next_handler, event_ref, _user_data) -> int:
@@ -249,7 +289,7 @@ class MacHotkeyListener(QObject):
                     ctypes.byref(hk_id),
                 )
                 if err == 0 and hk_id.signature == sig and hk_id.id in signals:
-                    signals[hk_id.id][2].emit()
+                    signals[hk_id.id][3].emit()
                 return 0
 
             # Keep a reference to the ctypes callback so it is never garbage-collected.
@@ -263,15 +303,15 @@ class MacHotkeyListener(QObject):
                 print(f"Could not install macOS hotkey handler (OSStatus {status}).")
                 return
 
-            for hid, (key_name, key_code, _sig) in signals.items():
+            for hid, (label, key_code, mods, _sig) in signals.items():
                 hk_ref = ctypes.c_void_p()
                 hk_id = _EventHotKeyID(sig, hid)
                 err = _carbon.RegisterEventHotKey(
-                    key_code, controlKey | optionKey, hk_id, target, 0, ctypes.byref(hk_ref)
+                    key_code, mods, hk_id, target, 0, ctypes.byref(hk_ref)
                 )
                 if err == 0:
                     self._hotkey_refs.append(hk_ref)
                 else:
-                    print(f"Ctrl+Option+{key_name} could not be registered (OSStatus {err}); that hotkey is disabled.")
+                    print(f"{label} could not be registered (OSStatus {err}); that hotkey is disabled.")
         except Exception as e:
             print(f"macOS global hotkeys disabled: {e}")
