@@ -59,7 +59,9 @@ class TitleBar(QWidget):
 
     def mousePressEvent(self, e):
         if e.button() == Qt.LeftButton:
-            self.window().windowHandle().startSystemMove()
+            handle = self.window().windowHandle()
+            if not (handle and handle.startSystemMove()):
+                e.ignore()
 
 
 def tool_button(text: str, tip: str, name: str = "tb", checkable: bool = False) -> QPushButton:

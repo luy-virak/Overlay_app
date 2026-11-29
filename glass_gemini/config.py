@@ -29,3 +29,4 @@ AUTO_PROMPT = os.getenv(
 )
 
 IS_WIN = sys.platform == "win32"
+IS_MAC = sys.platform == "darwin"

@@ -1,11 +1,14 @@
 """The main glass chat window."""
 
 import html
+import os
+import subprocess
+import tempfile
 import time
 
 import markdown
 from PySide6.QtCore import QBuffer, QIODevice, Qt, QTimer
-from PySide6.QtGui import QColor, QCursor, QGuiApplication, QKeySequence, QPainter, QPainterPath, QShortcut
+from PySide6.QtGui import QColor, QCursor, QGuiApplication, QImage, QKeySequence, QPainter, QPainterPath, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QHBoxLayout,
@@ -16,27 +19,61 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from glass_gemini.config import AUTO_PROMPT, AUTO_SECONDS, GLASS_MODE, IS_WIN, OUTLINE
+from glass_gemini.config import AUTO_PROMPT, AUTO_SECONDS, GLASS_MODE, IS_MAC, IS_WIN, OUTLINE
 from glass_gemini.gemini import GeminiSession
+from glass_gemini.native import enable_glass, exclude_from_capture, set_topmost
 from glass_gemini.styles import CHAT_CSS, STYLE
 from glass_gemini.widgets import InputBox, Outline, TitleBar
-from glass_gemini.win32 import enable_acrylic, exclude_from_capture, set_topmost
 
 MD_EXT = ["fenced_code", "tables", "sane_lists", "nl2br"]
 SHOT_MAX_WIDTH = 1600  # downscale screenshots: faster upload, fewer tokens
 BUSY_TIMEOUT = 200  # s; > 2 x 90s HTTP timeout, so only truly hung requests get dropped
 
 
+def _encode_jpeg(img) -> bytes:
+    if img.width() > SHOT_MAX_WIDTH:
+        img = img.scaledToWidth(SHOT_MAX_WIDTH, Qt.SmoothTransformation)
+    buf = QBuffer()
+    buf.open(QIODevice.WriteOnly)
+    img.save(buf, "JPG", 88)
+    return bytes(buf.data())
+
+
 def grab_screen() -> bytes:
     """JPEG of the monitor under the mouse cursor."""
     screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
-    pm = screen.grabWindow(0)
-    if pm.width() > SHOT_MAX_WIDTH:
-        pm = pm.scaledToWidth(SHOT_MAX_WIDTH, Qt.SmoothTransformation)
-    buf = QBuffer()
-    buf.open(QIODevice.WriteOnly)
-    pm.save(buf, "JPG", 88)
-    return bytes(buf.data())
+    if IS_MAC:
+        # Qt's grabWindow(0) relies on deprecated CGWindowListCreateImage on macOS 15+;
+        # /usr/sbin/screencapture uses ScreenCaptureKit and respects NSWindowSharingNone.
+        geo = screen.geometry()
+        fd, tmp_path = tempfile.mkstemp(suffix=".jpg")
+        os.close(fd)
+        try:
+            res = subprocess.run(
+                [
+                    "/usr/sbin/screencapture",
+                    "-x",
+                    "-t",
+                    "jpg",
+                    "-R",
+                    f"{geo.x()},{geo.y()},{geo.width()},{geo.height()}",
+                    tmp_path,
+                ],
+                capture_output=True,
+                timeout=10,
+            )
+            if res.returncode == 0 and os.path.getsize(tmp_path) > 0:
+                img = QImage(tmp_path)
+                if not img.isNull():
+                    return _encode_jpeg(img)
+        except Exception:
+            pass
+        finally:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+    return _encode_jpeg(screen.grabWindow(0))
 
 
 class GlassChat(QWidget):
@@ -53,8 +90,9 @@ class GlassChat(QWidget):
         self.blur_ok = False
         self.capture_hidden = False
         self.busy = False
-        self.shot_on = False  # attach screenshot to next message (Ctrl+Shift+S)
-        self.auto_on = False  # auto-send screenshots (Ctrl+Alt+A, global)
+        self.shot_on = False  # attach screenshot to next message (Ctrl+Shift+S / Cmd+Shift+S)
+        self.auto_on = False  # auto-send screenshots (Ctrl+Alt+A / Ctrl+Option+A, global)
+        self._drag_offset = None
         self.messages: list[list] = []  # [role, text] (+ has_screenshot for user)
 
         self.session = GeminiSession(api_key)
@@ -129,14 +167,23 @@ class GlassChat(QWidget):
     def mousePressEvent(self, e):
         # Drag the window by its edge (the title bar is usually hidden).
         if e.button() == Qt.LeftButton:
-            self.windowHandle().startSystemMove()
+            handle = self.windowHandle()
+            if not (handle and handle.startSystemMove()):
+                self._drag_offset = e.globalPosition().toPoint() - self.frameGeometry().topLeft()
+
+    def mouseMoveEvent(self, e):
+        if self._drag_offset is not None and (e.buttons() & Qt.LeftButton):
+            self.move(e.globalPosition().toPoint() - self._drag_offset)
+
+    def mouseReleaseEvent(self, e):
+        self._drag_offset = None
 
     def showEvent(self, e):
         super().showEvent(e)
-        self.blur_ok = enable_acrylic(int(self.winId()))
+        self.blur_ok = enable_glass(int(self.winId()))
         # Keep this window out of screenshots so Gemini sees what's behind it.
         self.capture_hidden = exclude_from_capture(int(self.winId()))
-        if IS_WIN:
+        if IS_WIN or IS_MAC:
             set_topmost(int(self.winId()), True)
         self.update()
 
@@ -173,10 +220,17 @@ class GlassChat(QWidget):
     # ----- chat
     def render(self) -> None:
         if not self.messages:
-            self.view.setHtml(
-                '<p class="hint">Ctrl+Alt+G show/hide · Esc hide · Ctrl+L new chat · '
-                'Ctrl+Alt+A auto · Ctrl+Shift+S screenshot · Ctrl+Q quit'
-            )
+            if IS_MAC:
+                hint = (
+                    "Ctrl+Opt+G show/hide · Esc hide · ⌘L new chat · "
+                    "Ctrl+Opt+A auto · ⌘⇧S screenshot · ⌘Q quit"
+                )
+            else:
+                hint = (
+                    "Ctrl+Alt+G show/hide · Esc hide · Ctrl+L new chat · "
+                    "Ctrl+Alt+A auto · Ctrl+Shift+S screenshot · Ctrl+Q quit"
+                )
+            self.view.setHtml(f'<p class="hint">{hint}')
             return
         out = []
         for role, text, *extra in self.messages:
